@@ -63,7 +63,7 @@ final class Cli
 
             case 'version':
             case '--version':
-            case '-V':
+            case '-v':
                 echo 'Trongate CLI ' . Info::CLI_VERSION . PHP_EOL;
                 return 0;
 

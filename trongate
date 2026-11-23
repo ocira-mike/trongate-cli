@@ -21,7 +21,7 @@ if (PHP_SAPI !== 'cli') {
 if (PHP_VERSION_ID < 80000) {
     fwrite(
         STDERR,
-        "Trongate v2 requires PHP 8.0 or newer (running " . PHP_VERSION . ").\n"
+        "Trongate v2 requires PHP 8.0 or newer (running " . PHP_VERSION . ")."
     );
     exit(1);
 }
@@ -38,7 +38,7 @@ $standaloneCommands = [
     '-h',
     'version',
     '--version',
-    '-V',
+    '-v',
     'logo',
 ];
 
