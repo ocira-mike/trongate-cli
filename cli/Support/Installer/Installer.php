@@ -51,6 +51,7 @@ final class Context
     public string $tempZipFile = '';
     public string $extractPath = '';
     public string $sourceDir = '';
+    public string $gitWorkingDir = '';
     public string $configFile = '';
     public string $databaseConfigFile = '';
     public string $databaseName = '';
@@ -852,18 +853,40 @@ final class FileSystem
     public static function removeTree(string $path): void
     {
         if (is_link($path) || is_file($path)) {
-            if (!@unlink($path)) {
-                throw new InstallException(
-                    'Could not remove file: ' . $path,
-                    EXIT_FILESYSTEM
-                );
+
+            // Windows may preserve the read-only attribute on Git files.
+            if (PHP_OS_FAMILY === 'Windows') {
+                @chmod($path, 0666);
             }
 
-            return;
+            // Retry briefly in case Windows or antivirus software
+            // temporarily holds the file.
+            for ($attempt = 0; $attempt < 4; $attempt++) {
+
+                if (@unlink($path)) {
+                    return;
+                }
+
+                if (PHP_OS_FAMILY === 'Windows') {
+                    @chmod($path, 0666);
+                }
+
+                usleep(150000);
+            }
+
+            throw new InstallException(
+                'Could not remove file: ' . $path,
+                EXIT_FILESYSTEM
+            );
         }
 
         if (!is_dir($path)) {
             return;
+        }
+
+        // Windows can mark extracted or Git-created directories read-only.
+        if (PHP_OS_FAMILY === 'Windows') {
+            @chmod($path, 0777);
         }
 
         $items = scandir($path);
@@ -921,6 +944,74 @@ final class FileSystem
             $filtered,
             RecursiveIteratorIterator::SELF_FIRST
         );
+    }
+
+    /**
+     * Copy a Git checkout to a clean temporary directory, excluding .git.
+     *
+     * This avoids asking Windows to delete Git pack/index files while Git or
+     * another process may still hold them open. The original checkout is kept
+     * separately for best-effort cleanup after installation.
+     */
+    public static function copyFrameworkSource(string $source, string $destination): void
+    {
+        if (!is_dir($source) || !@mkdir($destination, 0700)) {
+            throw new InstallException(
+                'Could not create clean framework staging directory.',
+                EXIT_FILESYSTEM
+            );
+        }
+
+        try {
+            $iterator = self::frameworkIterator($source);
+
+            foreach ($iterator as $item) {
+                $relative = $iterator->getSubPathName();
+                $target = $destination . DIRECTORY_SEPARATOR . $relative;
+
+                if ($item->isLink()) {
+                    throw new InstallException(
+                        'Framework source contains a symbolic link: ' . $relative,
+                        EXIT_INTEGRITY
+                    );
+                }
+
+                if ($item->isDir()) {
+                    if (!is_dir($target) && !@mkdir($target, 0775, true)) {
+                        throw new InstallException(
+                            'Could not create staging directory: ' . $relative,
+                            EXIT_FILESYSTEM
+                        );
+                    }
+
+                    continue;
+                }
+
+                $parent = dirname($target);
+
+                if (!is_dir($parent) && !@mkdir($parent, 0775, true)) {
+                    throw new InstallException(
+                        'Could not create staging directory: ' . $relative,
+                        EXIT_FILESYSTEM
+                    );
+                }
+
+                if (!@copy($item->getPathname(), $target)) {
+                    throw new InstallException(
+                        'Could not stage framework file: ' . $relative,
+                        EXIT_FILESYSTEM
+                    );
+                }
+            }
+        } catch (Throwable $error) {
+            try {
+                self::removeTree($destination);
+            } catch (Throwable $cleanupError) {
+                // Preserve the original staging error.
+            }
+
+            throw $error;
+        }
     }
 
     /**
@@ -1021,8 +1112,16 @@ final class FileSystem
     {
         foreach (array_reverse($context->createdPaths) as $path) {
             if (is_link($path) || is_file($path)) {
+                if (PHP_OS_FAMILY === 'Windows') {
+                    @chmod($path, 0666);
+                }
+
                 @unlink($path);
             } elseif (is_dir($path)) {
+                if (PHP_OS_FAMILY === 'Windows') {
+                    @chmod($path, 0777);
+                }
+
                 // Remove only directories made by this installer and only if empty.
                 @rmdir($path);
             }
@@ -1754,8 +1853,13 @@ final class FetchStep extends BaseStep
             return;
         }
 
+        // On Windows, prefer the ZIP route. Git pack/index files can remain
+        // locked by Git, antivirus software, or filesystem scanners, making
+        // reliable cleanup of the temporary .git directory impossible.
+        // Linux and macOS continue to use the faster shallow Git clone.
         if (
-            $context->expectedSha256 === ''
+            PHP_OS_FAMILY !== 'Windows'
+            && $context->expectedSha256 === ''
             && $this->gitAvailable()
             && $this->cloneWithGit($context)
         ) {
@@ -1852,24 +1956,38 @@ final class FetchStep extends BaseStep
         @exec($command, $lines, $code);
 
         if ($code === 0 && is_dir($staging)) {
-            $gitMetadata = $staging . DIRECTORY_SEPARATOR . '.git';
+            $cleanSource = sys_get_temp_dir()
+                . DIRECTORY_SEPARATOR
+                . 'trongate-source-'
+                . bin2hex(random_bytes(6));
 
-            if (is_dir($gitMetadata) || is_link($gitMetadata)) {
+            try {
+                FileSystem::copyFrameworkSource($staging, $cleanSource);
+            } catch (Throwable $error) {
+                $this->logger->log(
+                    'Could not prepare clean Git source: ' . $error->getMessage()
+                );
+
                 try {
-                    FileSystem::removeTree($gitMetadata);
-                } catch (Throwable $error) {
-                    // The copy iterator independently excludes .git, so a
-                    // cleanup failure must not cause repository metadata to
-                    // enter the installed project.
+                    FileSystem::removeTree($staging);
+                } catch (Throwable $cleanupError) {
                     $this->logger->log(
-                        'Git metadata cleanup warning: ' . $error->getMessage()
+                        'Failed Git staging cleanup: ' . $cleanupError->getMessage()
                     );
                 }
+
+                return false;
             }
 
-            $context->sourceDir = $staging;
+            $context->sourceDir = $cleanSource;
+            $context->gitWorkingDir = $staging;
             $context->gitUsed = true;
-            $this->logger->log('Git clone completed (without .git metadata): ' . $staging);
+
+            $this->logger->log(
+                'Git clone completed; framework copied to clean staging directory: '
+                . $cleanSource
+            );
+
             return true;
         }
 
@@ -1892,19 +2010,42 @@ final class FetchStep extends BaseStep
 
     public function rollback(Context $context): void
     {
-        if (
-            $context->sourceDir !== ''
-            && is_dir($context->sourceDir)
-        ) {
-            FileSystem::removeTree($context->sourceDir);
-            $context->sourceDir = '';
+        // FetchStep owns temporary download/source directories. Their cleanup
+        // must never replace the original installation error during rollback.
+        foreach (['sourceDir', 'gitWorkingDir'] as $property) {
+            $path = $context->{$property};
+
+            if ($path === '') {
+                continue;
+            }
+
+            try {
+                if (is_dir($path) || is_file($path) || is_link($path)) {
+                    FileSystem::removeTree($path);
+                }
+            } catch (Throwable $error) {
+                $this->logger->log(
+                    'Temporary ' . $property . ' cleanup warning: '
+                    . $error->getMessage()
+                );
+
+                $this->output->warn(
+                    'Could not remove temporary ' . $property
+                    . '; installation rollback will continue.'
+                );
+            } finally {
+                // Do not attempt the same locked path again from another step.
+                $context->{$property} = '';
+            }
         }
 
-        if (
-            $context->tempZipFile !== ''
-            && is_file($context->tempZipFile)
-        ) {
-            @unlink($context->tempZipFile);
+        if ($context->tempZipFile !== '') {
+            if (is_file($context->tempZipFile) && !@unlink($context->tempZipFile)) {
+                $this->logger->log(
+                    'Temporary ZIP cleanup warning: ' . $context->tempZipFile
+                );
+            }
+
             $context->tempZipFile = '';
         }
     }
@@ -1993,13 +2134,55 @@ final class PlaceStep extends BaseStep
         );
 
         if ($context->sourceDir !== '' && is_dir($context->sourceDir)) {
-            FileSystem::removeTree($context->sourceDir);
-            $context->sourceDir = '';
+            try {
+                FileSystem::removeTree($context->sourceDir);
+                $context->sourceDir = '';
+            } catch (Throwable $error) {
+                $this->output->warn(
+                    'Framework installed, but temporary source cleanup failed: '
+                    . $error->getMessage()
+                );
+
+                $this->logger->log(
+                    'Temporary source cleanup warning: '
+                    . $error->getMessage()
+                );
+            }
+        }
+
+        if (
+            $context->gitWorkingDir !== ''
+            && is_dir($context->gitWorkingDir)
+        ) {
+            try {
+                FileSystem::removeTree($context->gitWorkingDir);
+                $context->gitWorkingDir = '';
+            } catch (Throwable $error) {
+                $this->output->warn(
+                    'Framework installed, but Git temporary files could not be removed: '
+                    . $error->getMessage()
+                );
+                $this->logger->log(
+                    'Git working directory cleanup warning: '
+                    . $error->getMessage()
+                );
+            }
         }
 
         if ($context->extractPath !== '' && is_dir($context->extractPath)) {
-            FileSystem::removeTree($context->extractPath);
-            $context->extractPath = '';
+            try {
+                FileSystem::removeTree($context->extractPath);
+                $context->extractPath = '';
+            } catch (Throwable $error) {
+                $this->output->warn(
+                    'Framework installed, but temporary extraction cleanup failed: '
+                    . $error->getMessage()
+                );
+                $this->logger->log(
+                    'Temporary extraction cleanup warning: '
+                    . $error->getMessage()
+                );
+            }
         }
 
         if (
@@ -2013,21 +2196,28 @@ final class PlaceStep extends BaseStep
 
     public function rollback(Context $context): void
     {
+        // Remove only files created by this step. FetchStep owns downloaded
+        // sources and Git checkouts; deleting them here caused duplicate
+        // cleanup attempts when Windows kept a Git pack index file locked.
         FileSystem::rollbackCreatedPaths($context);
 
-        if ($context->sourceDir !== '' && is_dir($context->sourceDir)) {
-            FileSystem::removeTree($context->sourceDir);
-            $context->sourceDir = '';
-        }
+        if ($context->extractPath !== '') {
+            try {
+                if (is_dir($context->extractPath)) {
+                    FileSystem::removeTree($context->extractPath);
+                }
+            } catch (Throwable $error) {
+                $this->logger->log(
+                    'Temporary extraction rollback warning: '
+                    . $error->getMessage()
+                );
 
-        if ($context->extractPath !== '' && is_dir($context->extractPath)) {
-            FileSystem::removeTree($context->extractPath);
-            $context->extractPath = '';
-        }
-
-        if ($context->tempZipFile !== '' && is_file($context->tempZipFile)) {
-            @unlink($context->tempZipFile);
-            $context->tempZipFile = '';
+                $this->output->warn(
+                    'Could not remove the temporary extraction directory; rollback will continue.'
+                );
+            } finally {
+                $context->extractPath = '';
+            }
         }
     }
 }
@@ -2490,17 +2680,17 @@ final class SetupControllerStep extends BaseStep
                 public function index()
                 {
                     $start_time = microtime(true);
-            
+
                     if (BASE_URL === '****') {
                         http_response_code(503);
                         echo '<code>BASE_URL</code> has not been set.';
                         die();
                     }
-            
+
                     $load_time = (microtime(true) - $start_time) * 1000;
-            
+
                     $data['load_time'] = number_format($load_time, 3);
-            
+
                     $this->view('complete', $data);
                 }
 PHP;
@@ -2508,17 +2698,17 @@ PHP;
             $replacement = <<<'PHP'
     public function index() {
         $start_time = microtime(true);
-       
+
         if (BASE_URL === '****') {
             http_response_code(503);
             echo '<code>BASE_URL</code> has not been set.';
             die();
         }
-    
+
         $load_time = (microtime(true) - $start_time) * 1000;
-    
+
         $data['load_time'] = number_format($load_time, 3);
-    
+
         $this->view('complete', $data);
     }
 
@@ -3046,7 +3236,7 @@ function showHelp(Output $output): int
     $output->box('Trongate Framework Installer', 'cyan');
     $output->line('Installs framework files into the current directory.');
     $output->line();
-    $output->line('Usage: '); 
+    $output->line('Usage: ');
     $output->line(' php trongate install');
     $output->line(' php trongate install [options]');
     $output->line();
@@ -3403,7 +3593,7 @@ function run(array $arguments): int
             $output->info('Log: ' . $logger->path());
         }
 
-        return $error->exitCode;
+        return $error->exitCode; 
     } catch (Throwable $error) {
         $output->error(
             'Unexpected error: ' . $error->getMessage()
