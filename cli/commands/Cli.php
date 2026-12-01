@@ -67,10 +67,12 @@ final class Cli
                 echo 'Trongate CLI ' . Info::CLI_VERSION . PHP_EOL;
                 return 0;
 
+            case 'help':
             case '--help':
             case '-h':
+                Logo::render();
                 Help::render($argv[2] ?? null);
-                break;
+                return 0;
         }
 
         // "php trongate create module blog" / "php trongate make module blog"
