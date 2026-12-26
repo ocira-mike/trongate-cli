@@ -1117,7 +1117,7 @@ PHP;
                     break;
                 case 'enum':
                     $kind    = 'select';
-                    $options = array_map('strval', str_getcsv($arg, ',', "'"));
+                    $options = array_map('strval', str_getcsv($arg, ',', "'", '\\'));
                     break;
             }
 
